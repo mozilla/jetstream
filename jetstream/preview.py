@@ -29,6 +29,7 @@ def sampled_enrollment_query(
         )
 
     enrollments_sql = analysis.enrollments_query(time_limits=time_limits)
+    use_glean_ids = analysis.resolve_use_glean_ids(use_glean_ids)
 
     analysis_unit = (
         AnalysisUnit.PROFILE_GROUP
@@ -68,20 +69,20 @@ def sampled_enrollment_query(
     ):
         enrollments_sql = f"""
             SELECT
-                client_id AS analysis_id,
+                {analysis_id} AS analysis_id,
                 "control" AS branch,
                 DATE(MIN(submission_timestamp)) AS enrollment_date,
                 COUNT(submission_timestamp) AS num_enrollment_events
             FROM `moz-fx-data-shared-prod.{exp.app_id}.events_stream`
             WHERE
-                client_id IS NOT NULL
+                {analysis_id} IS NOT NULL
                 AND DATE(submission_timestamp)
                     BETWEEN '{time_limits.first_enrollment_date}'
                         AND '{time_limits.last_enrollment_date}'
                 AND event_category = "nimbus_events"
                 AND event_name = "enrollment"
                 AND sample_id < {population_sample_size}
-            GROUP BY client_id, branch
+            GROUP BY {analysis_id}, branch
             """
     elif enrollments_query_type == EnrollmentsQueryType.FENIX_FALLBACK:
         enrollments_sql = """
