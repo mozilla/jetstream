@@ -4,6 +4,7 @@ import mozanalysis
 import pytest
 import toml
 from metric_config_parser.analysis import AnalysisSpec
+from metric_config_parser.data_source import DataSource
 from metric_config_parser.exposure_signal import ExposureSignal as MetricConfigParserExposureSignal
 
 from jetstream.config import ConfigLoader
@@ -84,6 +85,32 @@ class TestExposureSignal:
             mozanalysis.exposure.ExposureSignal,
         )
         assert exposure_signal.to_mozanalysis_exposure_signal(time_limits).build_query(time_limits)
+
+    def test_exposure_signal_to_mozanalysis_keeps_glean_and_legacy_id_columns(self):
+        time_limits = mozanalysis.experiment.TimeLimits(
+            first_enrollment_date="2019-01-05",
+            last_enrollment_date="2019-01-06",
+            analysis_windows=(mozanalysis.experiment.AnalysisWindow(2, 4),),
+            first_date_data_required="2019-01-07",
+            last_date_data_required="2019-01-10",
+        )
+        exposure_signal = ExposureSignal(
+            name="exposure",
+            data_source=DataSource(
+                name="test_data_source",
+                from_expression="test.test",
+                glean_client_id_column="client_id",
+                legacy_client_id_column="legacy_telemetry_client_id",
+            ),
+            select_expression="TRUE",
+            friendly_name="Exposure",
+            description="Exposure",
+        )
+
+        data_source = exposure_signal.to_mozanalysis_exposure_signal(time_limits).data_source
+
+        assert data_source.glean_client_id_column == "client_id"
+        assert data_source.legacy_client_id_column == "legacy_telemetry_client_id"
 
     def test_exposure_signal_from_config(self, experiments):
         """Custom exposure signals support `window_start` and `window_end`."""
