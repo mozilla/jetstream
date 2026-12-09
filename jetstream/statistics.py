@@ -15,6 +15,7 @@ import mozanalysis.bayesian_stats.binary
 import mozanalysis.frequentist_stats.bootstrap
 import mozanalysis.frequentist_stats.linear_models
 import mozanalysis.metrics
+import mozanalysis.utils
 import numpy as np
 import pandas as pd
 from google.cloud import bigquery
@@ -1093,7 +1094,7 @@ class EmpiricalCDF(Statistic):
 
 @attr.s(auto_attribs=True, kw_only=True)
 class PopulationRatio(Statistic):
-    """Computes mean statistic using linear model.
+    """Computes the population ratio using bootstrap.
 
     Parameters:
     - numerator (str): column label (metric name) from dataframe
@@ -1136,6 +1137,141 @@ class PopulationRatio(Statistic):
             ma_result=ma_result,
             metric_name=metric,
             statistic_name="population_ratio",
+            reference_branch=reference_branch,
+            ci_width=self.confidence_interval,
+        )
+
+
+@attr.s(auto_attribs=True, kw_only=True)
+class LinearModelPopulationRatio(Statistic):
+    """Computes the population ratio (sum of numerator / sum of denominator) using
+    the linear model inferences of `LinearModelMean` on a linearized ratio column,
+    as a resampling-free alternative to `PopulationRatio`.
+
+    Parameters:
+    - numerator (str): column label (metric name) from dataframe
+    - denominator (str): column label (metric name) from dataframe
+    - confidence_interval (float): Default 0.95.
+    - drop_highest (float): threshold above which values will be *clipped*, applied
+        per branch to the numerator and denominator separately (as in
+        `PopulationRatio`). 0.0 means no values will be clipped. Default 0.0.
+    """
+
+    numerator: str
+    denominator: str
+    confidence_interval: float = 0.95
+    drop_highest: float = 0.0
+
+    def transform(
+        self,
+        df: DataFrame,
+        metric: str,
+        reference_branch: str,
+        experiment: Experiment,
+        analysis_basis: AnalysisBasis,
+        segment: str,
+    ) -> StatisticResultCollection:
+        # `metric` is an all-NULL placeholder for `depends_on` metrics
+        data = df[["branch", self.numerator, self.denominator]].dropna()
+        branch = data["branch"]
+        raw_numerator = data[self.numerator].astype(float)
+
+        # clip per branch, as the `PopulationRatio` bootstrap does
+        # (unlike `LinearModelMean`, which uses a pooled threshold)
+        clipped = data[[self.numerator, self.denominator]].astype(float)
+        threshold_quantile = 1 - self.drop_highest
+        if self.drop_highest > 0:
+            for b in branch.unique():
+                in_branch = branch == b
+                clipped.loc[in_branch] = mozanalysis.utils.filter_outliers(
+                    clipped.loc[in_branch].to_numpy(), threshold_quantile
+                )
+        numerator, denominator = clipped[self.numerator], clipped[self.denominator]
+
+        # check for all-zero denominator
+        zero_denominator_branches = sorted(
+            b for b, values in denominator.groupby(branch) if (values == 0).all()
+        )
+        if zero_denominator_branches:
+            raise StatisticComputationException(
+                f"Cannot compute statistic {self.name()} for metric {metric}: all "
+                f"{self.denominator} values are zero in branch(es) {zero_denominator_branches}, "
+                "so the ratio is undefined."
+            )
+
+        # check if relative uplift is undefined like in LinearModelMean
+        ref_raw_numerator = raw_numerator[branch == reference_branch]
+        if (numerator[branch == reference_branch] == 0).all():
+            n = len(ref_raw_numerator)
+            level = logging.WARNING
+            if (ref_raw_numerator == 0).all():
+                reason = (
+                    f"reference branch '{reference_branch}' has {n} non-null "
+                    f"client(s) and all {self.numerator} values are zero"
+                )
+                resolution = "check metric configuration to ensure non-zero values are expected."
+            else:
+                # Clipping is an error that can be fixed by changing the metric/stat config
+                threshold = ref_raw_numerator.quantile(threshold_quantile)
+                reason = (
+                    f"reference branch '{reference_branch}' has {n} non-null "
+                    f"client(s) but outlier clipping results in all {self.numerator} values "
+                    f"being zero (per-branch {threshold_quantile:.3f} quantile threshold "
+                    f"is {threshold})"
+                )
+                resolution = (
+                    "check statistic configuration: clipping threshold is "
+                    f"'{self.drop_highest}' - should it be set to 0?"
+                )
+                level = logging.ERROR
+
+            msg = (
+                f"Skipping computing statistic {self.name()} for metric "
+                f"{metric}: {reason}. Cannot compute because the "
+                "relative uplift (treatment/reference) is undefined "
+                f"when the reference ratio is zero. FIX: {resolution}"
+            )
+
+            logger.log(
+                level,
+                msg,
+                exc_info=StatisticComputationException(msg),
+                extra={
+                    "experiment": experiment.normandy_slug if experiment is not None else None,
+                    "metric": metric,
+                    "statistic": self.name(),
+                    "analysis_basis": analysis_basis.value,
+                    "segment": segment,
+                    "analysis_period": self.period.value if self.period else None,
+                },
+            )
+            return StatisticResultCollection.model_validate([])
+
+        # Delta-method linearization (Deng et al. 2018, https://arxiv.org/abs/1803.06336):
+        # within each branch b,
+        #   linearized_i = R_b + (x_i - R_b * y_i) / mean_b(y),  R_b = sum_b(x) / sum_b(y)
+        # Its branch mean is exactly R_b and its variance is the delta-method variance
+        # of R_b, so the linear model gives ratio inferences without resampling.
+        # Individual CIs are delta-method CIs; comparative CIs use a single residual
+        # variance shared across branches (nonrobust OLS), as in `LinearModelMean`.
+        numerator_mean = numerator.groupby(branch).transform("mean")
+        denominator_mean = denominator.groupby(branch).transform("mean")
+        ratio = numerator_mean / denominator_mean
+        linearized = ratio + (numerator - ratio * denominator) / denominator_mean
+
+        ma_result = mozanalysis.frequentist_stats.linear_models.compare_branches_lm(
+            pd.DataFrame({"branch": branch, metric: linearized}),
+            col_label=metric,
+            ref_branch_label=reference_branch,
+            threshold_quantile=None,  # already clipped above
+            alphas=[1 - self.confidence_interval],
+            interactive=False,
+        )
+
+        return flatten_simple_compare_branches_result(
+            ma_result=ma_result,
+            metric_name=metric,
+            statistic_name="population_ratio_lm",
             reference_branch=reference_branch,
             ci_width=self.confidence_interval,
         )
