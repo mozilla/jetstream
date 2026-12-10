@@ -14,6 +14,7 @@ from metric_config_parser.metric import AnalysisPeriod
 from mozanalysis.bayesian_stats.bayesian_bootstrap import get_bootstrap_samples
 from mozilla_nimbus_schemas.jetstream import AnalysisBasis
 
+from jetstream.errors import StatisticComputationException
 from jetstream.statistics import (
     Binomial,
     BootstrapMean,
@@ -22,6 +23,7 @@ from jetstream.statistics import (
     EmpiricalCDF,
     KernelDensityEstimate,
     LinearModelMean,
+    LinearModelPopulationRatio,
     PerClientDAUImpact,
     PopulationRatio,
     StatisticResult,
@@ -745,6 +747,114 @@ class TestStatistics:
         assert len(results.root) == 0
         records = [r for r in caplog.records if "Not enough clients" in r.message]
         assert len(records) == 2
+
+    @staticmethod
+    def _ratio_data(n_control=6000, n_treatment=4000, lift=1.05):
+        rng = np.random.default_rng(42)
+        frames = []
+        for branch, n, rate in [
+            ("control", n_control, 0.1),
+            ("treatment", n_treatment, 0.1 * lift),
+        ]:
+            sap = rng.negative_binomial(1, 0.3, n)
+            frames.append(
+                pd.DataFrame({"branch": branch, "ad_click": rng.binomial(sap, rate), "sap": sap})
+            )
+        df = pd.concat(frames, ignore_index=True)
+        df["ad_ratio"] = np.nan
+        return df
+
+    def test_linear_model_population_ratio(self):
+        df = self._ratio_data()
+        stat = LinearModelPopulationRatio(numerator="ad_click", denominator="sap")
+        results = stat.transform(
+            df, "ad_ratio", "control", None, AnalysisBasis.ENROLLMENTS, "all"
+        ).root
+        assert {r.statistic for r in results} == {"population_ratio_lm"}
+
+        sums = df.groupby("branch")[["ad_click", "sap"]].sum()
+        ratios = sums["ad_click"] / sums["sap"]
+        individual = {r.branch: r for r in results if r.comparison is None}
+        for branch, result in individual.items():
+            assert result.point == pytest.approx(ratios[branch], rel=1e-9)
+            # delta-method CI for the ratio
+            b = df[df.branch == branch]
+            y_bar = b.sap.mean()
+            se = (b.ad_click - ratios[branch] * b.sap).std(ddof=1) / (y_bar * np.sqrt(len(b)))
+            assert result.lower == pytest.approx(ratios[branch] - 1.96 * se, rel=1e-3)
+            assert result.upper == pytest.approx(ratios[branch] + 1.96 * se, rel=1e-3)
+
+        diff = next(r for r in results if r.comparison == "difference")
+        assert diff.branch == "treatment"
+        assert diff.point == pytest.approx(ratios["treatment"] - ratios["control"], rel=1e-9)
+        rel = next(r for r in results if r.comparison == "relative_uplift")
+        assert rel.point == pytest.approx(ratios["treatment"] / ratios["control"] - 1, rel=1e-6)
+
+    def test_linear_model_population_ratio_drop_highest(self):
+        df = self._ratio_data()
+        stat = LinearModelPopulationRatio(
+            numerator="ad_click", denominator="sap", drop_highest=0.01
+        )
+        results = stat.transform(
+            df, "ad_ratio", "control", None, AnalysisBasis.ENROLLMENTS, "all"
+        ).root
+        control = next(r for r in results if r.comparison is None and r.branch == "control")
+        b = df[df.branch == "control"]
+        clipped_x = b.ad_click.clip(upper=b.ad_click.quantile(0.99))
+        clipped_y = b.sap.clip(upper=b.sap.quantile(0.99))
+        assert control.point == pytest.approx(clipped_x.sum() / clipped_y.sum(), rel=1e-9)
+
+    @pytest.mark.parametrize(
+        ("drop_highest", "n_nonzero", "level", "reason", "fix"),
+        [
+            (
+                0.0,
+                0,
+                logging.WARNING,
+                "has 6000 non-null client(s) and all ad_click values are zero",
+                "check metric configuration",
+            ),
+            (
+                0.01,
+                10,
+                logging.ERROR,
+                "has 6000 non-null client(s) but outlier clipping results in all ad_click "
+                "values being zero",
+                "clipping threshold is '0.01'",
+            ),
+        ],
+    )
+    def test_linear_model_population_ratio_zero_reference_ratio(
+        self, experiments, caplog, drop_highest, n_nonzero, level, reason, fix
+    ):
+        df = self._ratio_data()
+        control = df.branch == "control"
+        df.loc[control, "ad_click"] = 0
+        df.loc[df[control].index[:n_nonzero], "ad_click"] = 5
+        stat = LinearModelPopulationRatio(
+            numerator="ad_click", denominator="sap", drop_highest=drop_highest
+        )
+        with caplog.at_level(logging.WARNING, logger="jetstream.statistics"):
+            results = stat.apply(df, "ad_ratio", experiments[1], AnalysisBasis.ENROLLMENTS, "all")
+        # control as reference is skipped; treatment as reference still produces results
+        assert {r.comparison_to_branch for r in results.root if r.comparison} == {"treatment"}
+        records = [r for r in caplog.records if "Skipping computing statistic" in r.message]
+        assert len(records) == 1
+        assert records[0].levelno == level
+        assert f"reference branch 'control' {reason}" in records[0].message
+        assert "when the reference ratio is zero" in records[0].message
+        assert fix in records[0].message
+
+    def test_linear_model_population_ratio_zero_denominator(self):
+        df = self._ratio_data()
+        df.loc[df.branch == "treatment", "sap"] = 0
+        df.loc[df.branch == "treatment", "ad_click"] = 0
+        stat = LinearModelPopulationRatio(numerator="ad_click", denominator="sap")
+        with pytest.raises(
+            StatisticComputationException,
+            match=re.escape("all sap values are zero in branch(es) ['treatment']"),
+        ):
+            stat.transform(df, "ad_ratio", "control", None, AnalysisBasis.ENROLLMENTS, "all")
 
 
 class TestStatisticExport:
