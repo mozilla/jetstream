@@ -84,6 +84,39 @@ def test_get_timelimits_if_ready(experiments):
     assert analysis._get_timelimits_if_ready(AnalysisPeriod.DAYS_28, date)
 
 
+@pytest.mark.parametrize(
+    ("threshold", "use_glean_ids", "expected_table"),
+    [
+        (None, False, "telemetry.events"),
+        (None, True, "firefox_desktop.events_stream"),
+        # experiments[0] starts 2019-12-01
+        (dt.datetime(2019, 12, 2, tzinfo=pytz.utc), False, "telemetry.events"),
+        (dt.datetime(2019, 12, 1, tzinfo=pytz.utc), False, "firefox_desktop.events_stream"),
+    ],
+)
+def test_enrollments_query_glean_ids_threshold(
+    experiments, monkeypatch, threshold, use_glean_ids, expected_table
+):
+    monkeypatch.setattr(jetstream.analysis, "GLEAN_IDS_AS_DEFAULT_THRESHOLD", threshold)
+    analysis = _empty_analysis(experiments)
+    time_limits = analysis._get_timelimits_if_ready(
+        AnalysisPeriod.DAY, dt.datetime(2019, 12, 8, tzinfo=pytz.utc)
+    )
+
+    sql = analysis.enrollments_query(time_limits, use_glean_ids=use_glean_ids)
+
+    assert f"moz-fx-data-shared-prod.{expected_table}" in sql
+
+
+def test_resolve_use_glean_ids_ignored_for_glean_platforms(fenix_experiments):
+    fenix = fenix_experiments[0]
+    config = AnalysisSpec.default_for_experiment(fenix, ConfigLoader.configs).resolve(
+        fenix, ConfigLoader.configs
+    )
+
+    assert Analysis("spam", "eggs", config).resolve_use_glean_ids(True) is False
+
+
 def test_validate_doesnt_explode(experiments, monkeypatch):
     m = Mock()
     m.return_value = -1

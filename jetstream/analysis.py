@@ -19,6 +19,7 @@ from google.cloud import bigquery
 from google.cloud.bigquery.job import WriteDisposition
 from google.cloud.exceptions import Conflict
 from metric_config_parser.analysis import AnalysisConfiguration
+from metric_config_parser.experiment import EnrollmentsQueryType
 from metric_config_parser.metric import AnalysisPeriod
 from mozanalysis.experiment import Experiment, TimeLimits, partition_metrics_by_data_source
 from mozanalysis.utils import add_days
@@ -77,6 +78,13 @@ def _successful_metrics_dict(
         }
     except Exception:
         return {}
+
+
+# Experiments starting on or after this date use Glean IDs and Glean enrollments by default
+# (same as --use-glean-ids). Temporary, for the desktop Glean migration; will be set to match
+# the cutover date.
+# Must be timezone-aware (UTC), like experiment start dates.
+GLEAN_IDS_AS_DEFAULT_THRESHOLD: datetime | None = None
 
 
 @attr.s(auto_attribs=True)
@@ -1107,6 +1115,32 @@ class Analysis:
 
         return True
 
+    def resolve_use_glean_ids(self, use_glean_ids: bool) -> bool:
+        """Safety check for `use_glean_ids`: use glean IDs if requested,
+        or if the experiment starts on or after GLEAN_IDS_AS_DEFAULT_THRESHOLD.
+
+        Only applies to legacy (normandy) enrollments; other platforms already use
+        Glean IDs, and their data sources don't set `glean_client_id_column`, so we
+        want to ensure we don't change their behavior at all.
+        """
+        enrollments_query_type = (
+            self.config.experiment.enrollments_query_type
+            or PLATFORM_CONFIGS[self.config.experiment.app_name].enrollments_query_type
+        )
+        if enrollments_query_type != EnrollmentsQueryType.NORMANDY:
+            if use_glean_ids:
+                logger.warning(
+                    f"Ignoring use_glean_ids for {self.config.experiment.normandy_slug}: "
+                    f"only applies to {EnrollmentsQueryType.NORMANDY.value} enrollments"
+                )
+            return False
+        start_date = self.config.experiment.start_date
+        return use_glean_ids or (
+            GLEAN_IDS_AS_DEFAULT_THRESHOLD is not None
+            and start_date is not None
+            and start_date >= GLEAN_IDS_AS_DEFAULT_THRESHOLD
+        )
+
     def _app_id_to_bigquery_dataset(self, app_id: str) -> str:
         return re.sub(r"[^a-zA-Z0-9]", "_", app_id).lower()
 
@@ -1125,6 +1159,7 @@ class Analysis:
         experiment_slug = self.config.experiment.normandy_slug
         self.check_runnable()
         assert self.config.experiment.start_date is not None  # for mypy
+        use_glean_ids = self.resolve_use_glean_ids(use_glean_ids)
 
         dates_enrollment = self.config.experiment.enrollment_period + 1
 
@@ -1358,6 +1393,7 @@ class Analysis:
 
         self.check_runnable(current_date)
         assert self.config.experiment.start_date is not None  # for mypy
+        use_glean_ids = self.resolve_use_glean_ids(use_glean_ids)
 
         # make sure enrollment is actually ended (and enrollment is not manually overridden)
         if (
@@ -1841,7 +1877,7 @@ class Analysis:
             exposure_signal,
             segments,
             self.config.experiment.sample_size or None,
-            use_glean_ids=use_glean_ids,
+            use_glean_ids=self.resolve_use_glean_ids(use_glean_ids),
         )
 
     def ensure_enrollments(self, current_date: datetime, use_glean_ids: bool = False) -> None:
