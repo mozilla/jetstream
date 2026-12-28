@@ -29,7 +29,7 @@ pip install -e .
 
 - Run `tox` from wherever you cloned this repository. (You don't need to install jetstream first.)
 
-  - To run integration tests, run `tox -e py310-integration`.
+  - To run integration tests, run `tox -e py311-integration`.
 
 ### Linting / Formatting
 
@@ -44,7 +44,7 @@ We use `ruff` for linting and formatting:
 We also use `mypy`:
 - `mypy -p jetstream`
 
-You can also run `tox py310-format` to run all the ruff and mypy checks.
+You can also run `tox -e py311-format` to run all the ruff and mypy checks.
 
 
 ## Dependencies
