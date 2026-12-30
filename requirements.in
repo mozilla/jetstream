@@ -298,7 +298,7 @@ protobuf==7.36.2
     #   proto-plus
 psutil==7.2.2
     # via distributed
-pyarrow==26.0.0
+pyarrow==26.0.1
     # via
     #   db-dtypes
     #   marginaleffects
